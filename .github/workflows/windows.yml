@@ -11,18 +11,26 @@ jobs:
       - name: Download Apache and build dependencies
         shell: pwsh
         run: |
-          Expand-Archive clothing-store-coursework.zip project
-          Copy-Item apache-win64.zip apache.zip
+          # Use the same Apache distribution as the original verified build.
+          Invoke-WebRequest 'https://raw.githubusercontent.com/Revilghjuhfvvbcn/clothing-store-coursework/d17a59dfdc2f483dd022b24290096aa2d125c5ef/apache-win64.zip' -OutFile apache.zip
+          if ((Get-FileHash apache.zip -Algorithm SHA256).Hash -ne '44961A929DFF16B767B3ADBCEA55760A942A00239B2891DC55806BE34029E1FC') {
+            throw 'Unexpected Apache distribution'
+          }
           Expand-Archive apache.zip .
           Invoke-WebRequest 'https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip' -OutFile sqlite.zip
           Expand-Archive sqlite.zip .
           New-Item -ItemType Directory -Force json/nlohmann | Out-Null
           Invoke-WebRequest 'https://raw.githubusercontent.com/nlohmann/json/v3.11.3/single_include/nlohmann/json.hpp' -OutFile json/nlohmann/json.hpp
+      - name: Build storefront
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
       - name: Compile Windows module
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-          cl /nologo /utf-8 /EHsc /std:c++17 /MD /LD /I Apache24\include /I sqlite-amalgamation-3540100 /I json project\backend\mod_store.cpp sqlite-amalgamation-3540100\sqlite3.c /link /LIBPATH:Apache24\lib libhttpd.lib libapr-1.lib libaprutil-1.lib /OUT:Apache24\modules\mod_store.so
+          cl /nologo /utf-8 /EHsc /std:c++17 /MD /LD /I Apache24\include /I sqlite-amalgamation-3540100 /I json backend\mod_store.cpp sqlite-amalgamation-3540100\sqlite3.c /link /LIBPATH:Apache24\lib libhttpd.lib libapr-1.lib libaprutil-1.lib /OUT:Apache24\modules\mod_store.so
       - name: Start Apache and test API
         shell: pwsh
         run: |
@@ -35,6 +43,8 @@ jobs:
           LoadModule authz_core_module modules/mod_authz_core.so
           LoadModule env_module modules/mod_env.so
           LoadModule dir_module modules/mod_dir.so
+          LoadModule mime_module modules/mod_mime.so
+          TypesConfig conf/mime.types
           DirectoryIndex index.html
           LoadModule store_module modules/mod_store.so
           DocumentRoot "$root/htdocs"
@@ -49,15 +59,16 @@ jobs:
           ErrorLog "$root/logs/error.log"
           "@
           Set-Content -Path Apache24/conf/test.conf -Value $config -Encoding ascii
-          Copy-Item project/frontend/index.html Apache24/htdocs/index.html
+          Copy-Item frontend/dist/* Apache24/htdocs -Recurse -Force
           & Apache24/bin/httpd.exe -t -f "$root/conf/test.conf"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Start-Process -WindowStyle Hidden -FilePath (Resolve-Path Apache24/bin/httpd.exe) -ArgumentList @('-f', "$root/conf/test.conf")
           Start-Sleep -Seconds 5
-          python project/tests/smoke.py
+          python tests/smoke.py
           if ($LASTEXITCODE -ne 0) { Get-Content Apache24/logs/error.log -ErrorAction SilentlyContinue; exit $LASTEXITCODE }
 
       - uses: actions/upload-artifact@v4
         with:
           name: forme-windows-module
           path: Apache24/modules/mod_store.so
+
