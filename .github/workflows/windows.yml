@@ -30,7 +30,7 @@ jobs:
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-          cl /nologo /utf-8 /EHsc /std:c++17 /MD /LD /I Apache24\include /I sqlite-amalgamation-3540100 /I json backend\mod_store.cpp sqlite-amalgamation-3540100\sqlite3.c /link /LIBPATH:Apache24\lib libhttpd.lib libapr-1.lib libaprutil-1.lib /OUT:Apache24\modules\mod_store.so
+          cl /nologo /utf-8 /EHsc /std:c++17 /MD /LD /I Apache24\include /I sqlite-amalgamation-3540100 /I json backend\mod_store.cpp sqlite-amalgamation-3540100\sqlite3.c /link /LIBPATH:Apache24\lib libcrypto.lib libhttpd.lib libapr-1.lib libaprutil-1.lib /OUT:Apache24\modules\mod_store.so
       - name: Start Apache and test API
         shell: pwsh
         run: |
@@ -64,6 +64,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Start-Process -WindowStyle Hidden -FilePath (Resolve-Path Apache24/bin/httpd.exe) -ArgumentList @('-f', "$root/conf/test.conf")
           Start-Sleep -Seconds 5
+          $env:FORME_TEST_DB = "$root/store.sqlite"
+          $env:FORME_TEST_HTPASSWD = "$root/bin/htpasswd.exe"
           python tests/smoke.py
           if ($LASTEXITCODE -ne 0) { Get-Content Apache24/logs/error.log -ErrorAction SilentlyContinue; exit $LASTEXITCODE }
 

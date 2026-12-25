@@ -14,7 +14,7 @@ jobs:
       - name: Verify API and transactions
         run: |
           for i in $(seq 1 30); do curl -fsS http://localhost:8080/api/products > /dev/null && break || sleep 1; done
-          python3 tests/smoke.py
+          FORME_TEST_CONTAINER=forme python3 tests/smoke.py
       - name: Apache logs
         if: failure()
         run: docker logs forme || true
