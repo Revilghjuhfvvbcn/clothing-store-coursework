@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
+  UserRound,
   ArrowDownRight,
   ArrowUpRight,
   ArrowUp,
@@ -198,14 +199,34 @@ function Details({ p, add, full, heart }) {
   );
 }
 
+let token = '';
+try {
+  token = sessionStorage.getItem('forme:session') || '';
+} catch {}
+function remember(value) {
+  token = value;
+  try {
+    if (value) sessionStorage.setItem('forme:session', value);
+    else sessionStorage.removeItem('forme:session');
+  } catch {}
+}
 async function api(path, method = 'GET', data) {
   const response = await fetch('/api/' + path, {
     method,
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: 'Bearer ' + token } : {}),
+    },
     body: JSON.stringify(data),
   });
   const result = await response.json();
-  if (!response.ok) throw Error(result.error || 'Ошибка сервера');
+  if (!response.ok) {
+    if (response.status === 401 && token && path !== 'login') {
+      remember('');
+      window.dispatchEvent(new Event('forme-expired'));
+    }
+    throw Error(result.error || 'Ошибка сервера');
+  }
   return result;
 }
 function useSaved(key, initial) {
@@ -241,7 +262,111 @@ function Bars({ data, amount }) {
     <p className="muted">Данные появятся после оформления заказов.</p>
   );
 }
+function AccessForm({ busy, submit, signup, toggle, error }) {
+  return (
+    <form className="access" onSubmit={submit}>
+      <p className="muted">
+        {signup
+          ? 'Регистрация покупателя'
+          : 'Войдите, чтобы оформить заказ или открыть свой профиль.'}
+      </p>
+      <label>
+        Логин
+        <input
+          name="login"
+          autoCapitalize="none"
+          autoComplete="username"
+          required
+          minLength={3}
+          maxLength={32}
+          placeholder="Латиница, цифры, дефис или _"
+        />
+      </label>
+      <label>
+        Пароль
+        <input
+          name="password"
+          type="password"
+          required
+          minLength={signup ? 12 : 1}
+          maxLength={72}
+          autoComplete={signup ? 'new-password' : 'current-password'}
+          placeholder={signup ? 'Не менее 12 символов' : 'Введите пароль'}
+        />
+      </label>
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+      <button className="primary" disabled={busy}>
+        {busy ? 'Подождите…' : signup ? 'Зарегистрироваться' : 'Войти'}
+        <ArrowRight />
+      </button>
+      <button type="button" className="text-button" disabled={busy} onClick={toggle}>
+        {signup ? 'Уже есть аккаунт? Войти' : 'Создать аккаунт'}
+      </button>
+    </form>
+  );
+}
 function App() {
+  const [user, setUser] = useState(null);
+  const admin = user?.role === 'admin';
+  const [afterLogin, returnCart] = useState(false);
+  const generation = useRef(0);
+  function clearAccount() {
+    ++generation.current;
+    remember('');
+    setUser(null);
+    setOrders([]);
+    E(null);
+    F(blank);
+    setPage('shop');
+    open(null);
+  }
+  async function login(e) {
+    e.preventDefault();
+    if (busy) return;
+    const fields = new FormData(e.currentTarget);
+    const password = fields.get('password');
+    if (new TextEncoder().encode(password).length > 72) {
+      warn('Слишком длинный пароль. Максимум 72 байта.');
+      return;
+    }
+    lock(true);
+    warn('');
+    try {
+      const data = await api(panel, 'POST', { login: fields.get('login').trim(), password });
+      remember(data.token);
+      setUser(data.user);
+      open(afterLogin ? 'cart' : null);
+      returnCart(false);
+      tell('Вы вошли как ' + data.user.login);
+      await refresh();
+    } catch (err) {
+      warn(err.message);
+    } finally {
+      lock(false);
+    }
+  }
+  async function logout() {
+    lock(true);
+    warn('');
+    try {
+      await api('logout', 'POST', {});
+      clearAccount();
+      tell('Вы вышли из аккаунта');
+    } catch {
+      warn('Не удалось завершить сеанс. Повторите выход.');
+    } finally {
+      lock(false);
+    }
+  }
+  function access(cart = false) {
+    returnCart(cart);
+    warn('');
+    open(user ? 'profile' : 'login');
+  }
   const [products, setProducts] = useState([]),
     [orders, setOrders] = useState([]);
   const [page, setPage] = useState('shop'),
@@ -265,18 +390,45 @@ function App() {
   const catalogRef = useRef(null),
     searchRef = useRef(null);
   async function refresh() {
+    const current = ++generation.current;
     try {
-      const [items, sales] = await Promise.all([api('products'), api('orders')]);
+      const [items, session] = await Promise.all([api('products'), api('session')]);
+      if (current !== generation.current) return;
       setProducts(items);
-      setOrders(sales);
       ready(true);
-    } catch {
-      warn('Не удалось загрузить данные. Проверьте запуск магазина.');
+      if (!session.user && token) {
+        clearAccount();
+        warn('Сеанс завершён. Войдите снова.');
+        return;
+      }
+      setUser(session.user);
+      const sales = session.user?.role === 'admin' ? await api('orders') : [];
+      if (current === generation.current) setOrders(sales);
+    } catch (err) {
+      if (current === generation.current) warn(err.message || 'Не удалось загрузить данные.');
     }
   }
   useEffect(() => {
+    function expired() {
+      clearAccount();
+      warn('Сеанс завершён. Войдите снова.');
+    }
+    window.addEventListener('forme-expired', expired);
     refresh();
+    return () => window.removeEventListener('forme-expired', expired);
   }, []);
+  useEffect(() => {
+    if (!user) return;
+    const check = () => {
+      if (document.visibilityState === 'visible' && !busy) refresh();
+    };
+    const timer = setInterval(check, 60000);
+    window.addEventListener('focus', check);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', check);
+    };
+  }, [user?.login, busy]);
   useEffect(() => {
     if (!message) return;
     const timer = setTimeout(() => tell(''), 3600);
@@ -365,6 +517,10 @@ function App() {
   }
   async function checkout() {
     if (busy || !count) return;
+    if (!user) {
+      access(true);
+      return;
+    }
     lock(true);
     warn('');
     try {
@@ -421,8 +577,12 @@ function App() {
     <>
       <button onClick={() => catalog()}>Каталог</button>
       <button onClick={() => open('about')}>О бренде</button>
-      <button onClick={() => go('admin')}>Управление</button>
-      <button onClick={() => go('reports')}>Отчёты</button>
+      {admin && (
+        <>
+          <button onClick={() => go('admin')}>Управление</button>
+          <button onClick={() => go('reports')}>Отчёты</button>
+        </>
+      )}
     </>
   );
   const problem = error && (
@@ -444,6 +604,15 @@ function App() {
         <Logo onClick={home} />
         <nav>{navigation}</nav>
         <div className="tools">
+          <button
+            className="account"
+            aria-label={user ? 'Профиль ' + user.login : 'Войти'}
+            title={user ? user.login : 'Войти'}
+            onClick={() => access()}
+          >
+            <UserRound />
+            <span>{user ? user.login : 'Войти'}</span>
+          </button>
           <button aria-label="Поиск" onClick={() => open('search')}>
             <Search />
           </button>
@@ -587,11 +756,11 @@ function App() {
             )}
           </section>
         )}
-        {page === 'admin' && (
+        {admin && page === 'admin' && (
           <section className="section">
             <p className="eyebrow">КАТАЛОГ И ОСТАТКИ</p>
             <h1 className="page-title">Управление товарами</h1>
-            <p className="muted">Учебный режим: управление доступно без входа.</p>
+            <p className="muted">Редактирование доступно администратору.</p>
             <div className="admin-layout">
               <form className="panel" onSubmit={save}>
                 <h2>{edit ? 'Изменить товар' : 'Новый товар'}</h2>
@@ -675,7 +844,7 @@ function App() {
             </div>
           </section>
         )}
-        {page === 'reports' && (
+        {admin && page === 'reports' && (
           <section className="section">
             <p className="eyebrow">АНАЛИТИКА МАГАЗИНА</p>
             <h1 className="page-title">Отчёты и графики</h1>
@@ -905,7 +1074,8 @@ function App() {
                 </div>
                 <p>Учебный заказ без оплаты и доставки</p>
                 <button className="primary" disabled={busy} onClick={checkout}>
-                  {busy ? 'Оформляем…' : 'Оформить заказ'} <ArrowUpRight />
+                  {busy ? 'Оформляем…' : user ? 'Оформить заказ' : 'Войти и оформить'}{' '}
+                  <ArrowUpRight />
                 </button>
                 <button className="text-button" onClick={close}>
                   Продолжить выбор
@@ -913,6 +1083,47 @@ function App() {
               </div>
             </>
           )}
+        </Sheet>
+      )}
+      {(panel === 'login' || panel === 'register') && (
+        <Sheet title={panel === 'login' ? 'Вход в FORME' : 'Создать аккаунт'} close={close}>
+          <AccessForm
+            key={panel}
+            submit={login}
+            busy={busy}
+            signup={panel === 'register'}
+            error={error}
+            toggle={() => {
+              warn('');
+              open(panel === 'register' ? 'login' : 'register');
+            }}
+          />
+        </Sheet>
+      )}
+      {panel === 'profile' && user && (
+        <Sheet title="Профиль" close={close}>
+          <div className="access">
+            <h3>{user.login}</h3>
+            <p className="muted">{admin ? 'Администратор' : 'Покупатель'}</p>
+            {admin && (
+              <>
+                <button className="soft" onClick={() => go('admin')}>
+                  Управление товарами
+                </button>
+                <button className="soft" onClick={() => go('reports')}>
+                  Отчёты и графики
+                </button>
+              </>
+            )}
+            {error && (
+              <p role="alert" className="error">
+                {error}
+              </p>
+            )}
+            <button className="primary" disabled={busy} onClick={logout}>
+              Выйти
+            </button>
+          </div>
         </Sheet>
       )}
       {panel === 'search' && (
@@ -956,7 +1167,10 @@ function App() {
       )}
       {panel === 'menu' && (
         <Sheet title="Меню" close={close}>
-          <div className="hits">{navigation}</div>
+          <div className="hits">
+            {navigation}
+            <button onClick={() => access()}>{user ? 'Профиль' : 'Войти'}</button>
+          </div>
         </Sheet>
       )}
       {panel === 'about' && (
@@ -975,7 +1189,7 @@ function App() {
         <Sheet title="Как оформить заказ" close={close}>
           <p>
             Выбери вещь своего размера и нажми «В корзину». Проверь количество и итоговую сумму,
-            затем нажми «Оформить заказ».
+            затем войди в аккаунт или зарегистрируйся и нажми «Оформить заказ».
           </p>
           <p>На экране появится номер заказа. Заказ учебный, без оплаты и доставки.</p>
           <button className="primary" onClick={() => open('cart')}>
