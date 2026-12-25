@@ -3,6 +3,10 @@
 #include <http_protocol.h>
 #include <http_request.h>
 #include <apr_strings.h>
+#include <apr_general.h>
+#include <apr_md5.h>
+#include <openssl/sha.h>
+#include <fstream>
 #include <sqlite3.h>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -77,6 +81,12 @@ void schema(DB &d) {
     d.exec("CREATE TABLE IF NOT EXISTS order_items(id INTEGER PRIMARY KEY, order_id INTEGER NOT "
            "NULL REFERENCES orders(id), product_name TEXT NOT NULL, category TEXT NOT NULL, size "
            "TEXT NOT NULL, price INTEGER NOT NULL, quantity INTEGER NOT NULL)");
+    d.exec("CREATE TABLE IF NOT EXISTS customers(login TEXT PRIMARY KEY "
+           "CHECK(login!='admin'),password_hash TEXT NOT NULL)");
+    d.exec("CREATE TABLE IF NOT EXISTS sessions(key_hash TEXT PRIMARY KEY, login TEXT NOT "
+           "NULL,admin_version TEXT NOT NULL,expires INTEGER NOT NULL)");
+    d.exec("CREATE TABLE IF NOT EXISTS order_owners(order_id INTEGER PRIMARY KEY REFERENCES "
+           "orders(id),login TEXT NOT NULL)");
     d.exec("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY)");
     d.exec("BEGIN IMMEDIATE");
     try {
@@ -150,7 +160,159 @@ void save_product(DB &d, const json &j, int id) {
     if (id && sqlite3_changes(d.db) == 0)
         throw std::runtime_error("Товар не найден");
 }
-json handle(DB &d, request_rec *r) {
+// Администратор настраивается владельцем через htpasswd вне корня сайта.
+// Регистрация по HTTP всегда создаёт только покупателя.
+struct AccessError {
+    int code;
+    const char *message;
+};
+constexpr int sessionSeconds = 8 * 60 * 60;
+constexpr char adminLogin[] = "admin";
+
+std::string hexString(const unsigned char *data, size_t count) {
+    constexpr char alphabet[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(count * 2);
+    for (size_t i = 0; i < count; ++i) {
+        result.push_back(alphabet[data[i] >> 4]);
+        result.push_back(alphabet[data[i] & 15]);
+    }
+    return result;
+}
+std::string digest(const std::string &value) {
+    unsigned char hash[SHA256_DIGEST_LENGTH];
+    if (!SHA256(reinterpret_cast<const unsigned char *>(value.data()), value.size(), hash))
+        throw AccessError{500, "Ошибка сервера"};
+    return hexString(hash, sizeof(hash));
+}
+std::string newToken() {
+    unsigned char bytes[32];
+    if (apr_generate_random_bytes(bytes, sizeof(bytes)) != APR_SUCCESS)
+        throw AccessError{500, "Не удалось создать сессию"};
+    return hexString(bytes, sizeof(bytes));
+}
+std::string hashPassword(const std::string &password) {
+    unsigned char salt[16];
+    char result[64] = {};
+    if (apr_generate_random_bytes(salt, sizeof(salt)) != APR_SUCCESS ||
+        apr_bcrypt_encode(password.c_str(), 12, salt, sizeof(salt), result, sizeof(result)) !=
+            APR_SUCCESS)
+        throw AccessError{500, "Не удалось обработать пароль"};
+    return result;
+}
+std::string adminHash(const std::string &dbPath) {
+    std::ifstream input(dbPath + ".admin");
+    std::string line;
+    if (!std::getline(input, line))
+        return {};
+    if (!line.empty() && line.back() == '\r')
+        line.pop_back();
+    if (line.size() != 66 || line.compare(0, 8, "admin:$2") != 0 ||
+        (line[8] != 'y' && line[8] != 'b' && line[8] != 'a') || line[9] != '$')
+        return {};
+    return line.substr(6);
+}
+std::string tokenHash(request_rec *r) {
+    const char *header = apr_table_get(r->headers_in, "Authorization");
+    if (!header)
+        return {};
+    std::string value = header;
+    if (value.size() != 71 || value.compare(0, 7, "Bearer ") != 0 ||
+        value.find_first_not_of("0123456789abcdef", 7) != std::string::npos)
+        return {};
+    return digest(value.substr(7));
+}
+struct Account {
+    std::string login;
+    bool admin() const { return login == adminLogin; }
+    json info() const {
+        if (login.empty())
+            return nullptr;
+        return {{"login", login}, {"role", admin() ? "admin" : "customer"}};
+    }
+    void requireLogin() const {
+        if (login.empty())
+            throw AccessError{401, "Войдите в аккаунт"};
+    }
+    void requireAdmin() const {
+        requireLogin();
+        if (!admin())
+            throw AccessError{403, "Доступно только администратору"};
+    }
+};
+Account currentAccount(DB &d, request_rec *r, const std::string &dbPath) {
+    auto key = tokenHash(r);
+    if (key.empty())
+        return {};
+    Stmt s(d, "SELECT login,admin_version FROM sessions WHERE key_hash=? AND expires>unixepoch()");
+    s.text(1, key);
+    if (sqlite3_step(s.s) != SQLITE_ROW)
+        return {};
+    Account user{str(s.s, 0)};
+    if (user.admin()) {
+        auto hash = adminHash(dbPath);
+        if (hash.empty() || digest(hash) != str(s.s, 1))
+            return {};
+    }
+    return user;
+}
+json authenticate(DB &d, request_rec *r, const std::string &dbPath, bool signup) {
+    auto data = body(r);
+    auto login = field(data, "login", 32);
+    auto password = field(data, "password", 1024);
+    if (login.size() < 3 ||
+        login.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") !=
+            std::string::npos)
+        throw AccessError{
+            400,
+            "Логин от 3 до 32 символов. Используйте латиницу, цифры, дефис или подчёркивание."};
+    for (char &c : login)
+        if (c >= 'A' && c <= 'Z')
+            c += 'a' - 'A';
+    if (password.size() > 72 || password.find('\0') != std::string::npos || (signup && password.size() < 12))
+        throw AccessError{400, "Пароль должен содержать от 12 до 72 байт"};
+    Account user{login};
+    std::string version;
+    if (signup) {
+        if (user.admin() || data.contains("role"))
+            throw AccessError{403, "Можно создать только аккаунт покупателя"};
+        Stmt add(d, "INSERT OR IGNORE INTO customers(login,password_hash) VALUES(?,?)");
+        add.text(1, login);
+        add.text(2, hashPassword(password));
+        add.run();
+        if (!sqlite3_changes(d.db))
+            throw AccessError{409, "Логин занят"};
+    } else {
+        std::string hash;
+        if (user.admin()) {
+            hash = adminHash(dbPath);
+            version = digest(hash);
+        } else {
+            Stmt s(d, "SELECT password_hash FROM customers WHERE login=?");
+            s.text(1, login);
+            if (sqlite3_step(s.s) == SQLITE_ROW)
+                hash = str(s.s, 0);
+        }
+        if (hash.empty() || apr_password_validate(password.c_str(), hash.c_str()) != APR_SUCCESS)
+            throw AccessError{401, "Неверный логин или пароль"};
+    }
+    std::string token = newToken();
+    Stmt clean(d, "DELETE FROM sessions WHERE expires<=unixepoch() OR key_hash=?");
+    clean.text(1, tokenHash(r));
+    clean.run();
+    Stmt insert(
+        d,
+        "INSERT INTO sessions(key_hash,login,admin_version,expires) VALUES(?,?,?,unixepoch()+?)");
+    insert.text(1, digest(token));
+    insert.text(2, login);
+    insert.text(3, version);
+    insert.num(4, sessionSeconds);
+    insert.run();
+    return {{"token", token}, {"user", user.info()}};
+}
+
+json handle(DB &d, request_rec *r, const std::string &dbPath) {
     std::string path = r->uri, method = r->method;
     if (path == "/api/products" && method == "GET") {
         json out = json::array();
@@ -159,6 +321,24 @@ json handle(DB &d, request_rec *r) {
             out.push_back(product(s.s));
         return out;
     }
+    if (path == "/api/register" && method == "POST")
+        return authenticate(d, r, dbPath, true);
+    if (path == "/api/login" && method == "POST")
+        return authenticate(d, r, dbPath, false);
+    if (path == "/api/logout" && method == "POST") {
+        Stmt drop(d, "DELETE FROM sessions WHERE key_hash=?");
+        drop.text(1, tokenHash(r));
+        drop.run();
+        return {{"ok", true}};
+    }
+    const auto user = currentAccount(d, r, dbPath);
+    if (path == "/api/session" && method == "GET")
+        return {{"user", user.info()}};
+    // Все остальные операции закрыты по умолчанию.
+    if (path == "/api/orders" && method == "POST")
+        user.requireLogin();
+    else
+        user.requireAdmin();
     if (path == "/api/products" && method == "POST") {
         save_product(d, body(r), 0);
         return {{"ok", true}};
@@ -205,6 +385,10 @@ json handle(DB &d, request_rec *r) {
             Stmt order(d, "INSERT INTO orders(total) VALUES(0)");
             order.run();
             int oid = (int)sqlite3_last_insert_rowid(d.db), total = 0;
+            Stmt owner(d, "INSERT INTO order_owners(order_id,login) VALUES(?,?)");
+            owner.num(1, oid);
+            owner.text(2, user.login);
+            owner.run();
             for (auto &x : j["items"]) {
                 int id = integer(x, "id", 1, 2000000000), qty = integer(x, "quantity", 1, 1000);
                 Stmt p(d, "SELECT name,category,size,price,stock FROM products WHERE id=?");
@@ -256,7 +440,13 @@ int handler(request_rec *r) {
             throw std::runtime_error("STORE_DB_PATH не задан");
         DB d(path);
         schema(d);
-        auto result = handle(d, r).dump();
+        auto result = handle(d, r, path).dump();
+        ap_rwrite(result.data(), (int)result.size(), r);
+    } catch (const AccessError &e) {
+        r->status = e.code;
+        if (e.code == 401)
+            apr_table_set(r->headers_out, "WWW-Authenticate", "Bearer");
+        auto result = json({{"error", e.message}}).dump();
         ap_rwrite(result.data(), (int)result.size(), r);
     } catch (const json::exception &) {
         r->status = HTTP_BAD_REQUEST;
@@ -279,3 +469,4 @@ module AP_MODULE_DECLARE_DATA store_module = {STANDARD20_MODULE_STUFF,
                                               nullptr,
                                               hooks};
 }
+
