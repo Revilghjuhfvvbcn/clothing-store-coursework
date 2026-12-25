@@ -7,3 +7,7 @@ backend/*.o
 backend/*.lo
 backend/*.la
 .DS_Store
+
+*.sqlite.admin
+*.sqlite-*
+.env
